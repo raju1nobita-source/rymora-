@@ -208,11 +208,8 @@ title="Tap to add or change profile photo">
 <input id="profileName" placeholder="Your name" maxlength="50">
 <input id="profileUsername" placeholder="Username (e.g. raju_786)" maxlength="20">
 
-<div class="row">
-<button class="secondary" onclick="generateUsernameSuggestions()">Suggest Username</button>
-</div>
 <div id="usernameSuggestions" class="item small">
-Tap Suggest Username to see available names.
+Enter your name to get two username suggestions automatically.
 </div>
 
 <textarea id="profileBio" placeholder="Write something about yourself..." maxlength="160"></textarea>
@@ -660,57 +657,140 @@ alert("Could not remove photo: "+error.message);
 }
 
 // USERNAME SUGGESTIONS
+// Bengali names are transliterated into English letters before usernames are created.
+
+const bengaliConsonants={
+"ক":"k","খ":"kh","গ":"g","ঘ":"gh","ঙ":"ng",
+"চ":"ch","ছ":"chh","জ":"j","ঝ":"jh","ঞ":"n",
+"ট":"t","ঠ":"th","ড":"d","ঢ":"dh","ণ":"n",
+"ত":"t","থ":"th","দ":"d","ধ":"dh","ন":"n",
+"প":"p","ফ":"ph","ব":"b","ভ":"bh","ম":"m",
+"য":"j","র":"r","ল":"l","শ":"sh","ষ":"sh","স":"s","হ":"h",
+"ড়":"r","ঢ়":"rh","য়":"y"
+};
+
+const bengaliVowels={
+"অ":"o","আ":"a","ই":"i","ঈ":"i","উ":"u","ঊ":"u",
+"ঋ":"ri","এ":"e","ঐ":"oi","ও":"o","ঔ":"ou"
+};
+
+const bengaliMatras={
+"া":"a","ি":"i","ী":"i","ু":"u","ূ":"u","ৃ":"ri",
+"ে":"e","ৈ":"oi","ো":"o","ৌ":"ou"
+};
+
+function transliterateBengali(value){
+let output="";
+let pendingConsonant=false;
+
+for(const char of String(value||"")){
+if(bengaliConsonants[char]){
+if(pendingConsonant)output+="o";
+output+=bengaliConsonants[char];
+pendingConsonant=true;
+}else if(bengaliMatras[char]){
+if(pendingConsonant)output+=bengaliMatras[char];
+else output+=bengaliMatras[char];
+pendingConsonant=false;
+}else if(char==="্"){
+pendingConsonant=false;
+}else if(bengaliVowels[char]){
+if(pendingConsonant)output+="o";
+output+=bengaliVowels[char];
+pendingConsonant=false;
+}else if(char==="ং"){
+output+="ng";
+pendingConsonant=false;
+}else if(char==="ঁ"){
+output+="n";
+pendingConsonant=false;
+}else if(char==="ঃ"){
+output+="h";
+pendingConsonant=false;
+}else if(/[a-zA-Z0-9]/.test(char)){
+if(pendingConsonant)output+="o";
+output+=char.toLowerCase();
+pendingConsonant=false;
+}else{
+if(pendingConsonant)pendingConsonant=false;
+if(/\s/.test(char)||char==="-"||char==="_")output+="_";
+}
+}
+
+// A common English spelling for the Bengali name component "চৌ" is "chow".
+output=output.replace(/chou/g,"chow").replace(/chowdhuri/g,"chowdhury");
+return output
+.toLowerCase()
+.replace(/[^a-z0-9]+/g,"_")
+.replace(/^_+|_+$/g,"")
+.replace(/_+/g,"_");
+}
 
 function makeUsernameCandidate(base,number){
-let clean=cleanUsername(base).replace(/[^a-z0-9_]/g,"");
+let clean=cleanUsername(base).replace(/[^a-z0-9_]/g,"").replace(/^_+|_+$/g,"");
 if(clean.length<3)clean="rymorauser";
 return clean.slice(0,13)+"_"+number;
 }
 
+let usernameSuggestionTimer;
+let usernameSuggestionRun=0;
+
 async function generateUsernameSuggestions(){
 const box=$("usernameSuggestions");
-box.textContent="Finding available usernames...";
-
-if(!currentUser)return;
-
+const runId=++usernameSuggestionRun;
 const name=$("profileName").value.trim()||
-currentUser.displayName||"Rymora User";
+(currentUser&&currentUser.displayName)||"Rymora User";
 
-const base=name.toLowerCase().replace(/[^a-z0-9]/g,"").slice(0,12)||"rymorauser";
+const base=transliterateBengali(name)||"rymorauser";
 const found=[];
 const tried=new Set();
+
+box.textContent="Finding available usernames...";
+
+if(!currentUser){
+box.textContent="Sign in to generate username suggestions.";
+return;
+}
 
 try{
 let attempts=0;
 
-while(found.length<2&&attempts<40){
+while(found.length<2&&attempts<60){
+if(runId!==usernameSuggestionRun)return;
 attempts++;
-const number=Math.floor(100+Math.random()*9900);
+const number=Math.floor(1000+Math.random()*9000);
 const candidate=makeUsernameCandidate(base,number);
 
-if(tried.has(candidate)||selectedUsernameSuggestions.includes(candidate))continue;
+if(tried.has(candidate))continue;
 tried.add(candidate);
 
 const snap=await db.collection("usernames").doc(candidate).get();
+
+if(runId!==usernameSuggestionRun)return;
 
 if(!snap.exists||snap.data().uid===currentUser.uid){
 found.push(candidate);
 }
 }
 
+if(runId!==usernameSuggestionRun)return;
 shownUsernameSuggestions=found;
 
-if(!found.length){
-box.textContent="No suggestions found. Try again.";
+if(found.length<2){
+box.textContent=found.length
+?"Only one available suggestion found. Change your name to try again."
+:"No suggestions found. Change your name and try again.";
 return;
 }
 
 box.innerHTML="Available suggestions: "+found.map(username=>
-`<button class="secondary" onclick="chooseUsernameSuggestion('${username}')">@${safeText(username)}</button>`
+`<button class="secondary" type="button" onclick="chooseUsernameSuggestion('${username}')">@${safeText(username)}</button>`
 ).join("");
 
 }catch(error){
+if(runId===usernameSuggestionRun){
 box.textContent="Could not generate suggestions: "+error.message;
+}
 }
 }
 
@@ -718,34 +798,35 @@ function chooseUsernameSuggestion(username){
 if(!shownUsernameSuggestions.includes(username))return;
 
 $("profileUsername").value=username;
-selectedUsernameSuggestions.push(username);
-shownUsernameSuggestions=shownUsernameSuggestions.filter(x=>x!==username);
+shownUsernameSuggestions=[];
+usernameSuggestionRun++;
 
 const box=$("usernameSuggestions");
-box.innerHTML=shownUsernameSuggestions.length
-?"Other suggestions: "+shownUsernameSuggestions.map(x=>
-`<button class="secondary" onclick="chooseUsernameSuggestion('${x}')">@${safeText(x)}</button>`
-).join("")
-:"Suggestion selected. Tap Suggest Username for more.";
+box.textContent="Username selected. Both suggestions have been cleared.";
 }
 
-let usernameSuggestionTimer;
+$("profileName").addEventListener("input",function(){
+clearTimeout(usernameSuggestionTimer);
+usernameSuggestionRun++;
+shownUsernameSuggestions=[];
 
-$("profileName").addEventListener("input", function(){
-  clearTimeout(usernameSuggestionTimer);
+const box=$("usernameSuggestions");
+const name=$("profileName").value.trim();
 
-  const box = $("usernameSuggestions");
-  box.textContent = "Enter your name to get suggestions...";
+if(name.length<2){
+box.textContent="Enter at least 2 characters to get username suggestions.";
+return;
+}
 
-  usernameSuggestionTimer = setTimeout(function(){
-    if($("profileName").value.trim().length >= 2){
-      generateUsernameSuggestions();
-    } else {
-      box.textContent = "Enter at least 2 characters.";
-    }
-  }, 700);
+box.textContent="Preparing two username suggestions...";
+
+usernameSuggestionTimer=setTimeout(function(){
+if($("profileName").value.trim().length>=2){
+generateUsernameSuggestions();
+}
+},700);
 });
-  
+
 // LOAD PROFILE
 
 async function loadProfile(){
