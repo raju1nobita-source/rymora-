@@ -768,7 +768,7 @@ const snap=await db.collection("usernames").doc(candidate).get();
 
 if(runId!==usernameSuggestionRun)return;
 
-if(!snap.exists||snap.data().uid===currentUser.uid){
+if(!snap.exists){
 found.push(candidate);
 }
 }
