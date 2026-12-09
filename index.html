@@ -412,13 +412,18 @@ const credential=await auth.createUserWithEmailAndPassword(email,password);
 const user=credential.user;
 await user.updateProfile({displayName:name});
 
-await db.collection("users").doc(user.uid).set({
+const now= firebase.firestore.FieldValue.serverTimestamp();
+const batch=db.batch();
+batch.set(db.collection("users").doc(user.uid),{
 uid:user.uid,name,email,phone,
 phoneVerificationStatus:phone?"Unverified":"Not provided",
 username:"",bio:"",photoURL:"",
-createdAt:firebase.firestore.FieldValue.serverTimestamp(),
-updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+createdAt:now,updatedAt:now
 },{merge:true});
+batch.set(db.collection("publicProfiles").doc(user.uid),{
+uid:user.uid,name,username:"",bio:"",photoURL:"",updatedAt:now
+},{merge:true});
+await batch.commit();
 }catch(error){
 showMessage("authMessage",authError(error),"error");
 }finally{
@@ -640,10 +645,15 @@ if(!confirm("Remove your profile photo?"))return;
 try{
 // This clears the profile reference in Firestore. The old ImageKit file remains
 // in the media library until a server-side delete endpoint is added.
-await db.collection("users").doc(currentUser.uid).set({
-photoURL:firebase.firestore.FieldValue.delete(),
-updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+const updateTime=firebase.firestore.FieldValue.serverTimestamp();
+const batch=db.batch();
+batch.set(db.collection("users").doc(currentUser.uid),{
+photoURL:firebase.firestore.FieldValue.delete(),updatedAt:updateTime
 },{merge:true});
+batch.set(db.collection("publicProfiles").doc(currentUser.uid),{
+photoURL:"",updatedAt:updateTime
+},{merge:true});
+await batch.commit();
 
 currentProfile={...(currentProfile||{})};
 delete currentProfile.photoURL;
@@ -836,6 +846,22 @@ try{
 const snap=await db.collection("users").doc(currentUser.uid).get();
 currentProfile=snap.exists?snap.data():{};
 
+// One-time migration for accounts created before publicProfiles was introduced.
+if(snap.exists){
+  const publicRef=db.collection("publicProfiles").doc(currentUser.uid);
+  const publicSnap=await publicRef.get();
+  if(!publicSnap.exists){
+    await publicRef.set({
+      uid:currentUser.uid,
+      name:currentProfile.name||currentUser.displayName||"",
+      username:currentProfile.username||"",
+      bio:currentProfile.bio||"",
+      photoURL:currentProfile.photoURL||"",
+      updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+    });
+  }
+}
+
 const name=currentProfile.name||currentUser.displayName||"";
 $("profileName").value=name;
 $("profileUsername").value=currentProfile.username||"";
@@ -966,6 +992,10 @@ try{
     if(photoURL)profileData.photoURL=photoURL;
 
     tx.set(userRef,profileData,{merge:true});
+    tx.set(db.collection("publicProfiles").doc(currentUser.uid),{
+      uid:currentUser.uid,name,username,bio,photoURL:photoURL||"",
+      updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+    },{merge:true});
   });
 
   await currentUser.updateProfile({displayName:name});
@@ -1012,7 +1042,7 @@ return;
 const targetUid=usernameSnap.data().uid;
 if(!targetUid||targetUid===currentUser.uid)return;
 
-const userSnap=await db.collection("users").doc(targetUid).get();
+const userSnap=await db.collection("publicProfiles").doc(targetUid).get();
 if(!userSnap.exists){
 result.textContent="User profile not found.";
 return;
@@ -1033,6 +1063,8 @@ if(messageReq.exists&&messageReq.data().status==="accepted"){
 messageButton='<span class="status">Text chat accepted</span>';
 }else if(messageReq.exists&&messageReq.data().status==="pending"){
 messageButton='<span class="status">Message request sent</span>';
+}else if(messageReq.exists&&messageReq.data().status==="rejected"){
+messageButton='<span class="status">Message request declined</span>';
 }else{
 messageButton=`<button onclick="sendMessageRequest('${targetUid}')">Message Request</button>`;
 }
@@ -1043,6 +1075,8 @@ if(contactReq.exists&&contactReq.data().status==="accepted"){
 contactButton='<span class="status">Contact accepted</span>';
 }else if(contactReq.exists&&contactReq.data().status==="pending"){
 contactButton='<span class="status">Contact request sent</span>';
+}else if(contactReq.exists&&contactReq.data().status==="rejected"){
+contactButton='<span class="status">Contact request declined</span>';
 }else{
 contactButton=`<button class="secondary" onclick="sendContactRequest('${targetUid}')">Add Contact</button>`;
 }
@@ -1078,7 +1112,7 @@ try{
 const [existing,senderSnap,receiverSnap]=await Promise.all([
 ref.get(),
 db.collection("users").doc(currentUser.uid).get(),
-db.collection("users").doc(targetUid).get()
+db.collection("publicProfiles").doc(targetUid).get()
 ]);
 
 if(existing.exists&&existing.data().status==="accepted"){
@@ -1105,6 +1139,11 @@ const latest=await tx.get(ref);
 if(latest.exists&&latest.data().status==="pending"){
 throw new Error("A pending message request already exists.");
 }
+const chatId=pairId(currentUser.uid,targetUid);
+const chatRef=db.collection("chats").doc(chatId);
+const messageRef=chatRef.collection("messages").doc(requestId+"_1");
+const [chatSnap,messageSnap]=await Promise.all([tx.get(chatRef),tx.get(messageRef)]);
+if(messageSnap.exists)throw new Error("This request message already exists.");
 
 tx.set(ref,{
 fromUid:currentUser.uid,
@@ -1118,9 +1157,12 @@ messageCount:1,
 createdAt:firebase.firestore.FieldValue.serverTimestamp(),
 updatedAt:firebase.firestore.FieldValue.serverTimestamp()
 });
+tx.set(chatRef,{members:[currentUser.uid,targetUid].sort(),updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});
+tx.set(messageRef,{
+senderUid:currentUser.uid,receiverUid:targetUid,text,source:"request",replyTo:null,
+createdAt:firebase.firestore.FieldValue.serverTimestamp()
 });
-
-await addMessageToChat(targetUid,text,"request");
+});
 alert("Message request sent. You can send one more message while pending.");
 searchUser();
 
@@ -1129,25 +1171,29 @@ alert(error.message||"Could not send message request.");
 }
 }
 async function sendPendingMessage(targetUid,text,replyTo=null){
-const ref=db.collection("messageRequests").doc(currentUser.uid+"_"+targetUid);
+const requestId=currentUser.uid+"_"+targetUid;
+const ref=db.collection("messageRequests").doc(requestId);
+const chatRef=db.collection("chats").doc(pairId(currentUser.uid,targetUid));
+const nextCount=2;
+const messageRef=chatRef.collection("messages").doc(requestId+"_"+nextCount);
 
 await db.runTransaction(async tx=>{
 const snap=await tx.get(ref);
 if(!snap.exists)throw new Error("Message request not found.");
-
 const data=snap.data();
-if(data.status==="accepted")return;
+if(data.status==="accepted")throw new Error("This request has already been accepted.");
 if(data.status!=="pending")throw new Error("This request is not active.");
 if(data.fromUid!==currentUser.uid)throw new Error("Only the request sender has the two-message limit.");
 if((data.messageCount||0)>=2)throw new Error("You have reached the two-message limit.");
-
-tx.update(ref,{
-messageCount:(data.messageCount||0)+1,
-updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+const [chatSnap,messageSnap]=await Promise.all([tx.get(chatRef),tx.get(messageRef)]);
+if(messageSnap.exists)throw new Error("You have already sent your second request message.");
+tx.update(ref,{messageCount:nextCount,updatedAt:firebase.firestore.FieldValue.serverTimestamp()});
+tx.set(chatRef,{members:[currentUser.uid,targetUid].sort(),updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});
+tx.set(messageRef,{
+senderUid:currentUser.uid,receiverUid:targetUid,text,source:"request",replyTo:replyTo||null,
+createdAt:firebase.firestore.FieldValue.serverTimestamp()
 });
 });
-
-await addMessageToChat(targetUid,text,"request",replyTo);
 }
 
 // CONTACT REQUEST
@@ -1161,7 +1207,7 @@ try{
 const [existing,senderSnap,receiverSnap]=await Promise.all([
 ref.get(),
 db.collection("users").doc(currentUser.uid).get(),
-db.collection("users").doc(targetUid).get()
+db.collection("publicProfiles").doc(targetUid).get()
 ]);
 
 if(existing.exists&&existing.data().status==="accepted"){
@@ -1228,13 +1274,24 @@ function listenAllRequests(){
 if(!currentUser)return;
 
 ["messageRequests","contactRequests"].forEach(collectionName=>{
-const unsub=db.collection(collectionName)
-.where("status","in",["pending","accepted"])
-.onSnapshot(snapshot=>{
-renderRequestCollection(collectionName,snapshot.docs.map(d=>({id:d.id,...d.data()})));
-},error=>console.error(collectionName,error));
-
-requestUnsubscribers.push(unsub);
+  const collection=db.collection(collectionName);
+  const records=new Map();
+  const render=()=>renderRequestCollection(collectionName,[...records.values()]);
+  [
+    collection.where("fromUid","==",currentUser.uid),
+    collection.where("toUid","==",currentUser.uid)
+  ].forEach((query,index)=>{
+    const unsub=query.where("status","in",["pending","accepted"])
+      .onSnapshot(snapshot=>{
+        snapshot.docChanges().forEach(change=>{
+          const item={id:change.doc.id,...change.doc.data()};
+          if(change.type==="removed")records.delete(item.id+"_"+index);
+          else records.set(item.id+"_"+index,item);
+        });
+        render();
+      },error=>console.error(collectionName,error));
+    requestUnsubscribers.push(unsub);
+  });
 });
 }
 
@@ -1277,14 +1334,21 @@ async function renderContacts(){
 if(!currentUser)return;
 
 try{
-const [messageSnap,contactSnap]=await Promise.all([
-db.collection("messageRequests").where("status","==","accepted").get(),
-db.collection("contactRequests").where("status","==","accepted").get()
+const loadAccepted=async collectionName=>{
+  const col=db.collection(collectionName);
+  const [sent,received]=await Promise.all([
+    col.where("fromUid","==",currentUser.uid).where("status","==","accepted").get(),
+    col.where("toUid","==",currentUser.uid).where("status","==","accepted").get()
+  ]);
+  return [...sent.docs,...received.docs];
+};
+const [messageDocs,contactDocs]=await Promise.all([
+  loadAccepted("messageRequests"),loadAccepted("contactRequests")
 ]);
 
 const map=new Map();
 
-messageSnap.docs.forEach(doc=>{
+messageDocs.forEach(doc=>{
 const r=doc.data();
 
 if(r.fromUid===currentUser.uid||r.toUid===currentUser.uid){
@@ -1299,7 +1363,7 @@ textAccepted:true,contactAccepted:false
 }
 });
 
-contactSnap.docs.forEach(doc=>{
+contactDocs.forEach(doc=>{
 const r=doc.data();
 
 if(r.fromUid===currentUser.uid||r.toUid===currentUser.uid){
@@ -1321,7 +1385,7 @@ const contacts=[...map.values()];
 
 const enriched=await Promise.all(contacts.map(async c=>{
 try{
-const snap=await db.collection("users").doc(c.uid).get();
+const snap=await db.collection("publicProfiles").doc(c.uid).get();
 if(snap.exists){
 const p=snap.data();
 c.photoURL=p.photoURL||"";
@@ -1476,8 +1540,13 @@ box.scrollTop=box.scrollHeight;
 
 async function addMessageToChat(targetUid,text,source,replyTo=null){
 const id=pairId(currentUser.uid,targetUid);
+const chatRef=db.collection("chats").doc(id);
+await chatRef.set({
+  members:[currentUser.uid,targetUid].sort(),
+  updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+},{merge:true});
 
-await db.collection("chats").doc(id).collection("messages").add({
+await chatRef.collection("messages").add({
 senderUid:currentUser.uid,
 receiverUid:targetUid,
 text,
