@@ -36,8 +36,7 @@ textarea{resize:vertical;min-height:75px}
 .link-btn:hover{background:transparent;color:white}
 .password-wrap{position:relative}
 .password-wrap input{padding-right:52px}
-.eye-btn{position:absolute;right:5px;top:10px;width:40px;height:39px;padding:8px;background:transparent;color:#cbb8ff;display:grid;place-items:center}
-.eye-btn svg{width:22px;height:22px;display:block;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.eye-btn{position:absolute;right:5px;top:10px;width:40px;height:39px;padding:8px;background:transparent;color:#cbb8ff}
 .eye-btn:hover{background:#302044}
 .message{display:none;padding:10px;margin:10px 0;border-radius:9px;font-size:13px}
 .message.error{display:block;background:#4a1e2b;color:#ffb8c2}
@@ -121,7 +120,7 @@ padding:8px 10px;margin:8px 0;font-size:12px;
 <input id="loginEmail" type="email" placeholder="Email address" autocomplete="email">
 <div class="password-wrap">
 <input id="loginPassword" type="password" placeholder="Password" autocomplete="current-password">
-<button class="eye-btn" type="button" onclick="togglePassword('loginPassword',this)" aria-label="Show password" title="Show password"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+<button class="eye-btn" type="button" onclick="togglePassword('loginPassword',this)">◉</button>
 </div>
 <button class="primary" id="loginBtn" onclick="login()">Login</button>
 <button class="link-btn" onclick="showForgot()">Forgot Password?</button>
@@ -136,7 +135,7 @@ padding:8px 10px;margin:8px 0;font-size:12px;
 <input id="signupEmail" type="email" placeholder="Email address">
 <div class="password-wrap">
 <input id="signupPassword" type="password" placeholder="Create password (minimum 6 characters)">
-<button class="eye-btn" type="button" onclick="togglePassword('signupPassword',this)" aria-label="Show password" title="Show password"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+<button class="eye-btn" type="button" onclick="togglePassword('signupPassword',this)">◉</button>
 </div>
 <input id="signupPhone" type="tel" placeholder="Phone number (optional)">
 <p class="small">Phone number is optional and remains Unverified until verification is implemented.</p>
@@ -372,11 +371,8 @@ function togglePassword(inputId,button){
 const input=$(inputId);
 const showing=input.type==="password";
 input.type=showing?"text":"password";
-button.innerHTML=showing
-?'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 5.2A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a16 16 0 0 1-3.1 3.9"/><path d="M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7a10.6 10.6 0 0 0 4-.8"/></svg>'
-:'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
+button.textContent=showing?"◉":"◎";
 button.setAttribute("aria-label",showing?"Hide password":"Show password");
-button.title=showing?"Hide password":"Show password";
 }
 
 function authError(error){
@@ -1543,20 +1539,47 @@ box.scrollTop=box.scrollHeight;
 }
 
 async function addMessageToChat(targetUid,text,source,replyTo=null){
-const id=pairId(currentUser.uid,targetUid);
-const chatRef=db.collection("chats").doc(id);
-await chatRef.set({
-  members:[currentUser.uid,targetUid].sort(),
-  updatedAt:firebase.firestore.FieldValue.serverTimestamp()
-},{merge:true});
+// Keep the chat update and message write in one transaction so Firestore
+// Rules can verify the request state and message creation atomically.
+const chatId=pairId(currentUser.uid,targetUid);
+const chatRef=db.collection("chats").doc(chatId);
+const outgoingRef=db.collection("messageRequests").doc(currentUser.uid+"_"+targetUid);
+const incomingRef=db.collection("messageRequests").doc(targetUid+"_"+currentUser.uid);
+const messageRef=chatRef.collection("messages").doc();
 
-await chatRef.collection("messages").add({
-senderUid:currentUser.uid,
-receiverUid:targetUid,
-text,
-source,
-replyTo:replyTo||null,
-createdAt:firebase.firestore.FieldValue.serverTimestamp()
+await db.runTransaction(async tx=>{
+  const [outgoing,incoming,chatSnap]=await Promise.all([
+    tx.get(outgoingRef),tx.get(incomingRef),tx.get(chatRef)
+  ]);
+  const outData=outgoing.exists?outgoing.data():null;
+  const inData=incoming.exists?incoming.data():null;
+  const accepted=(outData&&outData.status==="accepted")||
+    (inData&&inData.status==="accepted");
+  const pendingIncoming=inData&&inData.status==="pending"&&
+    inData.fromUid===targetUid&&inData.toUid===currentUser.uid;
+
+  if(source==="accepted"&&!accepted){
+    throw new Error("Accepted text chat is required to send this message.");
+  }
+  if(source==="request-reply"&&!pendingIncoming){
+    throw new Error("There is no active incoming message request to reply to.");
+  }
+  if(!["accepted","request-reply"].includes(source)){
+    throw new Error("Invalid message type.");
+  }
+
+  tx.set(chatRef,{
+    members:[currentUser.uid,targetUid].sort(),
+    updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+  },{merge:true});
+  tx.set(messageRef,{
+    senderUid:currentUser.uid,
+    receiverUid:targetUid,
+    text,
+    source,
+    replyTo:replyTo||null,
+    createdAt:firebase.firestore.FieldValue.serverTimestamp()
+  });
 });
 }
 
