@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#160d2b">
-<title>Rymora V2.0</title>
+<title>Rymora V2.0.1</title>
 
 <style>
 :root{
@@ -1438,8 +1438,10 @@ const reverseRequest=await getRequestStatus("messageRequests",otherUid,currentUs
 const accepted=(request&&request.status==="accepted")||
 (reverseRequest&&reverseRequest.status==="accepted");
 
-const pendingIncoming=request&&request.status==="pending"&&request.toUid===currentUser.uid;
-const pendingOutgoing=reverseRequest&&reverseRequest.status==="pending"&&reverseRequest.fromUid===currentUser.uid;
+// The request document in `request` is currentUser -> otherUid.
+// The reverse document is otherUid -> currentUser.
+const pendingOutgoing=request&&request.status==="pending"&&request.fromUid===currentUser.uid;
+const pendingIncoming=reverseRequest&&reverseRequest.status==="pending"&&reverseRequest.toUid===currentUser.uid;
 
 if(!accepted&&!pendingIncoming&&!pendingOutgoing){
 alert("You need a message request before chatting.");
