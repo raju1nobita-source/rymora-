@@ -1015,6 +1015,24 @@ try{
 }
 }
 
+
+// Read the two possible request directions using queries constrained to the
+// signed-in user's own sender/recipient fields. This avoids reading missing
+// deterministic document paths, which the current Firestore Rules may deny.
+async function getPairRequests(collectionName,uid1,uid2){
+const col=db.collection(collectionName);
+const [outgoingSnap,incomingSnap]=await Promise.all([
+col.where("fromUid","==",uid1).get(),
+col.where("toUid","==",uid1).get()
+]);
+const outgoingDoc=outgoingSnap.docs.find(doc=>doc.data().toUid===uid2)||null;
+const incomingDoc=incomingSnap.docs.find(doc=>doc.data().fromUid===uid2)||null;
+return {
+outgoing:outgoingDoc?{id:outgoingDoc.id,...outgoingDoc.data()}:null,
+incoming:incomingDoc?{id:incomingDoc.id,...incomingDoc.data()}:null
+};
+}
+
 // USER SEARCH
 
 async function searchUser(){
@@ -1033,7 +1051,6 @@ return;
 
 try{
 const usernameSnap=await db.collection("usernames").doc(username).get();
-
 if(!usernameSnap.exists){
 result.textContent="No user found with this username.";
 return;
@@ -1047,36 +1064,35 @@ if(!userSnap.exists){
 result.textContent="User profile not found.";
 return;
 }
-
 const profile=userSnap.data();
-const messageId=currentUser.uid+"_"+targetUid;
-const contactId=currentUser.uid+"_"+targetUid;
 
-const [messageReq,contactReq]=await Promise.all([
-db.collection("messageRequests").doc(messageId).get(),
-db.collection("contactRequests").doc(contactId).get()
+const [messagePair,contactPair]=await Promise.all([
+getPairRequests("messageRequests",currentUser.uid,targetUid),
+getPairRequests("contactRequests",currentUser.uid,targetUid)
 ]);
+const outMsg=messagePair.outgoing, inMsg=messagePair.incoming;
+const outContact=contactPair.outgoing, inContact=contactPair.incoming;
 
 let messageButton="";
-
-if(messageReq.exists&&messageReq.data().status==="accepted"){
+if((outMsg&&outMsg.status==="accepted")||(inMsg&&inMsg.status==="accepted")){
 messageButton='<span class="status">Text chat accepted</span>';
-}else if(messageReq.exists&&messageReq.data().status==="pending"){
+}else if(outMsg&&outMsg.status==="pending"){
 messageButton='<span class="status">Message request sent</span>';
-}else if(messageReq.exists&&messageReq.data().status==="rejected"){
+}else if(inMsg&&inMsg.status==="pending"){
+messageButton='<span class="status">Incoming message request — open it from Message Requests</span>';
+}else if(outMsg&&outMsg.status==="rejected"){
 messageButton='<span class="status">Message request declined</span>';
 }else{
 messageButton=`<button onclick="sendMessageRequest('${targetUid}')">Message Request</button>`;
 }
 
 let contactButton="";
-
-if(contactReq.exists&&contactReq.data().status==="accepted"){
+if((outContact&&outContact.status==="accepted")||(inContact&&inContact.status==="accepted")){
 contactButton='<span class="status">Contact accepted</span>';
-}else if(contactReq.exists&&contactReq.data().status==="pending"){
+}else if(outContact&&outContact.status==="pending"){
 contactButton='<span class="status">Contact request sent</span>';
-}else if(contactReq.exists&&contactReq.data().status==="rejected"){
-contactButton='<span class="status">Contact request declined</span>';
+}else if(inContact&&inContact.status==="pending"){
+contactButton='<span class="status">They sent you a contact request</span>';
 }else{
 contactButton=`<button class="secondary" onclick="sendContactRequest('${targetUid}')">Add Contact</button>`;
 }
@@ -1094,7 +1110,6 @@ result.innerHTML=`
 <div class="muted">${safeText(profile.bio||"")}</div>
 <div class="item-actions">${messageButton}${contactButton}</div>
 </div>`;
-
 }catch(error){
 result.textContent="Search failed: "+error.message;
 }
@@ -1104,78 +1119,64 @@ result.textContent="Search failed: "+error.message;
 
 async function sendMessageRequest(targetUid){
 if(!currentUser||!targetUid||targetUid===currentUser.uid)return;
-
 const requestId=currentUser.uid+"_"+targetUid;
 const ref=db.collection("messageRequests").doc(requestId);
 
 try{
-const [existing,senderSnap,receiverSnap]=await Promise.all([
-ref.get(),
+const [pair,senderSnap,receiverSnap]=await Promise.all([
+getPairRequests("messageRequests",currentUser.uid,targetUid),
 db.collection("users").doc(currentUser.uid).get(),
 db.collection("publicProfiles").doc(targetUid).get()
 ]);
-
-if(existing.exists&&existing.data().status==="accepted"){
-alert("This message request has already been accepted.");
-return;
+if((pair.outgoing&&pair.outgoing.status==="accepted")||(pair.incoming&&pair.incoming.status==="accepted")){
+alert("This text chat has already been accepted.");return;
 }
-if(existing.exists&&existing.data().status==="pending"){
-alert("You already have a pending message request.");
-return;
+if(pair.outgoing&&pair.outgoing.status==="pending"){
+alert("You already have a pending message request.");return;
+}
+if(pair.incoming&&pair.incoming.status==="pending"){
+alert("This user has already sent you a request. Open it from Message Requests.");return;
+}
+if(pair.outgoing&&pair.outgoing.status==="rejected"){
+alert("This message request was declined. A new request cannot be sent under the current security rules.");return;
 }
 if(!senderSnap.exists||!receiverSnap.exists)throw new Error("User profile not found.");
 
 const firstMessage=prompt("Write your first message (maximum 500 characters):");
 if(firstMessage===null)return;
-
 const text=firstMessage.trim();
-if(!text||text.length>500){
-alert("Message must contain 1–500 characters.");
-return;
-}
+if(!text||text.length>500){alert("Message must contain 1–500 characters.");return;}
 
-await db.runTransaction(async tx=>{
-const latest=await tx.get(ref);
-if(latest.exists&&latest.data().status==="pending"){
-throw new Error("A pending message request already exists.");
-}
+const batch=db.batch();
 const chatId=pairId(currentUser.uid,targetUid);
 const chatRef=db.collection("chats").doc(chatId);
 const messageRef=chatRef.collection("messages").doc(requestId+"_1");
-const [chatSnap,messageSnap]=await Promise.all([tx.get(chatRef),tx.get(messageRef)]);
-if(messageSnap.exists)throw new Error("This request message already exists.");
-
-tx.set(ref,{
-fromUid:currentUser.uid,
-toUid:targetUid,
-fromName:senderSnap.data().name||"",
-fromUsername:senderSnap.data().username||"",
-toName:receiverSnap.data().name||"",
-toUsername:receiverSnap.data().username||"",
-status:"pending",
-messageCount:1,
+batch.set(ref,{
+fromUid:currentUser.uid,toUid:targetUid,
+fromName:senderSnap.data().name||"",fromUsername:senderSnap.data().username||"",
+toName:receiverSnap.data().name||"",toUsername:receiverSnap.data().username||"",
+status:"pending",messageCount:1,
 createdAt:firebase.firestore.FieldValue.serverTimestamp(),
 updatedAt:firebase.firestore.FieldValue.serverTimestamp()
 });
-tx.set(chatRef,{members:[currentUser.uid,targetUid].sort(),updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});
-tx.set(messageRef,{
+batch.set(chatRef,{members:[currentUser.uid,targetUid].sort(),updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});
+batch.set(messageRef,{
 senderUid:currentUser.uid,receiverUid:targetUid,text,source:"request",replyTo:null,
 createdAt:firebase.firestore.FieldValue.serverTimestamp()
 });
-});
+await batch.commit();
 alert("Message request sent. You can send one more message while pending.");
 searchUser();
-
 }catch(error){
 alert(error.message||"Could not send message request.");
 }
 }
+
 async function sendPendingMessage(targetUid,text,replyTo=null){
 const requestId=currentUser.uid+"_"+targetUid;
 const ref=db.collection("messageRequests").doc(requestId);
 const chatRef=db.collection("chats").doc(pairId(currentUser.uid,targetUid));
-const nextCount=2;
-const messageRef=chatRef.collection("messages").doc(requestId+"_"+nextCount);
+const messageRef=chatRef.collection("messages").doc(requestId+"_2");
 
 await db.runTransaction(async tx=>{
 const snap=await tx.get(ref);
@@ -1185,9 +1186,7 @@ if(data.status==="accepted")throw new Error("This request has already been accep
 if(data.status!=="pending")throw new Error("This request is not active.");
 if(data.fromUid!==currentUser.uid)throw new Error("Only the request sender has the two-message limit.");
 if((data.messageCount||0)>=2)throw new Error("You have reached the two-message limit.");
-const [chatSnap,messageSnap]=await Promise.all([tx.get(chatRef),tx.get(messageRef)]);
-if(messageSnap.exists)throw new Error("You have already sent your second request message.");
-tx.update(ref,{messageCount:nextCount,updatedAt:firebase.firestore.FieldValue.serverTimestamp()});
+tx.update(ref,{messageCount:2,updatedAt:firebase.firestore.FieldValue.serverTimestamp()});
 tx.set(chatRef,{members:[currentUser.uid,targetUid].sort(),updatedAt:firebase.firestore.FieldValue.serverTimestamp()},{merge:true});
 tx.set(messageRef,{
 senderUid:currentUser.uid,receiverUid:targetUid,text,source:"request",replyTo:replyTo||null,
@@ -1200,40 +1199,39 @@ createdAt:firebase.firestore.FieldValue.serverTimestamp()
 
 async function sendContactRequest(targetUid){
 if(!currentUser||!targetUid||targetUid===currentUser.uid)return;
-
-const ref=db.collection("contactRequests").doc(currentUser.uid+"_"+targetUid);
-
+const requestId=currentUser.uid+"_"+targetUid;
+const ref=db.collection("contactRequests").doc(requestId);
 try{
-const [existing,senderSnap,receiverSnap]=await Promise.all([
-ref.get(),
+const [pair,senderSnap,receiverSnap]=await Promise.all([
+getPairRequests("contactRequests",currentUser.uid,targetUid),
 db.collection("users").doc(currentUser.uid).get(),
 db.collection("publicProfiles").doc(targetUid).get()
 ]);
-
-if(existing.exists&&existing.data().status==="accepted"){
-alert("You are already accepted contacts.");
-return;
+if((pair.outgoing&&pair.outgoing.status==="accepted")||(pair.incoming&&pair.incoming.status==="accepted")){
+alert("You are already accepted contacts.");return;
 }
-if(existing.exists&&existing.data().status==="pending"){
-alert("Contact request is already pending.");
-return;
+if(pair.outgoing&&pair.outgoing.status==="pending"){
+alert("Contact request is already pending.");return;
 }
+if(pair.incoming&&pair.incoming.status==="pending"){
+alert("This user has already sent you a contact request. Please respond to it.");return;
+}
+if(!senderSnap.exists||!receiverSnap.exists)throw new Error("User profile not found.");
 
+const updatedAt=firebase.firestore.FieldValue.serverTimestamp();
+if(pair.outgoing&&pair.outgoing.status==="rejected"){
+// The current Rules permit a sender to resend only by changing these fields.
+await ref.update({status:"pending",updatedAt});
+}else{
 await ref.set({
-fromUid:currentUser.uid,
-toUid:targetUid,
-fromName:senderSnap.exists?(senderSnap.data().name||""):"",
-fromUsername:senderSnap.exists?(senderSnap.data().username||""):"",
-toName:receiverSnap.exists?(receiverSnap.data().name||""):"",
-toUsername:receiverSnap.exists?(receiverSnap.data().username||""):"",
-status:"pending",
-createdAt:firebase.firestore.FieldValue.serverTimestamp(),
-updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+fromUid:currentUser.uid,toUid:targetUid,
+fromName:senderSnap.data().name||"",fromUsername:senderSnap.data().username||"",
+toName:receiverSnap.data().name||"",toUsername:receiverSnap.data().username||"",
+status:"pending",createdAt:updatedAt,updatedAt
 });
-
+}
 alert("Add Contact Request sent.");
 searchUser();
-
 }catch(error){
 alert("Could not send contact request: "+error.message);
 }
@@ -1423,31 +1421,21 @@ $("contactsList").textContent="Could not load contacts: "+error.message;
 // CHAT
 
 async function getRequestStatus(collectionName,uid1,uid2){
-const ids=[uid1+"_"+uid2,uid2+"_"+uid1];
-const snaps=await Promise.all(ids.map(id=>db.collection(collectionName).doc(id).get()));
-return snaps.find(s=>s.exists)?.data()||null;
+return await getPairRequests(collectionName,uid1,uid2);
 }
 
 async function openChat(otherUid,otherName,mode="accepted"){
 if(!currentUser||!otherUid)return;
-
 try{
-const request=await getRequestStatus("messageRequests",currentUser.uid,otherUid);
-const reverseRequest=await getRequestStatus("messageRequests",otherUid,currentUser.uid);
-
-const accepted=(request&&request.status==="accepted")||
-(reverseRequest&&reverseRequest.status==="accepted");
-
-// The request document in `request` is currentUser -> otherUid.
-// The reverse document is otherUid -> currentUser.
+const pair=await getRequestStatus("messageRequests",currentUser.uid,otherUid);
+const request=pair.outgoing;
+const reverseRequest=pair.incoming;
+const accepted=(request&&request.status==="accepted")||(reverseRequest&&reverseRequest.status==="accepted");
 const pendingOutgoing=request&&request.status==="pending"&&request.fromUid===currentUser.uid;
 const pendingIncoming=reverseRequest&&reverseRequest.status==="pending"&&reverseRequest.toUid===currentUser.uid;
-
 if(!accepted&&!pendingIncoming&&!pendingOutgoing){
-alert("You need a message request before chatting.");
-return;
+alert("You need a message request before chatting.");return;
 }
-
 activeChatUid=otherUid;
 activeChatId=pairId(currentUser.uid,otherUid);
 activeChatType=accepted?"accepted":"request";
@@ -1455,28 +1443,19 @@ replyTarget=null;
 activeChatMessages=[];
 $("replyPreview").classList.add("hidden");
 $("replyPreviewText").textContent="";
-
 $("chatTitle").textContent="Chat with "+otherName;
 $("chatNotice").textContent=accepted
 ?"Text chat is enabled. Contact permissions are managed separately."
 :"Message request chat. Pending sender is limited to two messages.";
-
 $("chatInput").disabled=false;
 $("sendChatBtn").disabled=false;
-
 if(messageUnsubscribe)messageUnsubscribe();
-
 messageUnsubscribe=db.collection("chats").doc(activeChatId)
 .collection("messages").orderBy("createdAt","asc").limit(100)
-.onSnapshot(snapshot=>{
-renderChat(snapshot.docs);
-},error=>{
+.onSnapshot(snapshot=>{renderChat(snapshot.docs);},error=>{
 $("chatBox").textContent="Could not load messages: "+error.message;
 });
-
-}catch(error){
-alert("Could not open chat: "+error.message);
-}
+}catch(error){alert("Could not open chat: "+error.message);}
 }
 
 function startReply(messageId){
@@ -1541,95 +1520,58 @@ box.scrollTop=box.scrollHeight;
 }
 
 async function addMessageToChat(targetUid,text,source,replyTo=null){
-// Keep the chat update and message write in one transaction so Firestore
-// Rules can verify the request state and message creation atomically.
+const pair=await getPairRequests("messageRequests",currentUser.uid,targetUid);
+const outData=pair.outgoing;
+const inData=pair.incoming;
+const accepted=(outData&&outData.status==="accepted")||(inData&&inData.status==="accepted");
+const pendingIncoming=inData&&inData.status==="pending"&&
+inData.fromUid===targetUid&&inData.toUid===currentUser.uid;
+if(source==="accepted"&&!accepted)throw new Error("Accepted text chat is required to send this message.");
+if(source==="request-reply"&&!pendingIncoming)throw new Error("There is no active incoming message request to reply to.");
+if(!["accepted","request-reply"].includes(source))throw new Error("Invalid message type.");
+
 const chatId=pairId(currentUser.uid,targetUid);
 const chatRef=db.collection("chats").doc(chatId);
-const outgoingRef=db.collection("messageRequests").doc(currentUser.uid+"_"+targetUid);
-const incomingRef=db.collection("messageRequests").doc(targetUid+"_"+currentUser.uid);
 const messageRef=chatRef.collection("messages").doc();
-
-await db.runTransaction(async tx=>{
-  const [outgoing,incoming,chatSnap]=await Promise.all([
-    tx.get(outgoingRef),tx.get(incomingRef),tx.get(chatRef)
-  ]);
-  const outData=outgoing.exists?outgoing.data():null;
-  const inData=incoming.exists?incoming.data():null;
-  const accepted=(outData&&outData.status==="accepted")||
-    (inData&&inData.status==="accepted");
-  const pendingIncoming=inData&&inData.status==="pending"&&
-    inData.fromUid===targetUid&&inData.toUid===currentUser.uid;
-
-  if(source==="accepted"&&!accepted){
-    throw new Error("Accepted text chat is required to send this message.");
-  }
-  if(source==="request-reply"&&!pendingIncoming){
-    throw new Error("There is no active incoming message request to reply to.");
-  }
-  if(!["accepted","request-reply"].includes(source)){
-    throw new Error("Invalid message type.");
-  }
-
-  tx.set(chatRef,{
-    members:[currentUser.uid,targetUid].sort(),
-    updatedAt:firebase.firestore.FieldValue.serverTimestamp()
-  },{merge:true});
-  tx.set(messageRef,{
-    senderUid:currentUser.uid,
-    receiverUid:targetUid,
-    text,
-    source,
-    replyTo:replyTo||null,
-    createdAt:firebase.firestore.FieldValue.serverTimestamp()
-  });
+const batch=db.batch();
+batch.set(chatRef,{
+members:[currentUser.uid,targetUid].sort(),
+updatedAt:firebase.firestore.FieldValue.serverTimestamp()
+},{merge:true});
+batch.set(messageRef,{
+senderUid:currentUser.uid,receiverUid:targetUid,text,source,replyTo:replyTo||null,
+createdAt:firebase.firestore.FieldValue.serverTimestamp()
 });
+await batch.commit();
 }
 
 async function sendChatMessage(){
 const text=$("chatInput").value.trim();
 if(!text||!activeChatUid||!activeChatId)return;
-
-if(text.length>2000){
-alert("Message is too long.");
-return;
-}
-
+if(text.length>2000){alert("Message is too long.");return;}
 try{
-const [outgoing,incoming]=await Promise.all([
-db.collection("messageRequests").doc(currentUser.uid+"_"+activeChatUid).get(),
-db.collection("messageRequests").doc(activeChatUid+"_"+currentUser.uid).get()
-]);
-
-const accepted=(outgoing.exists&&outgoing.data().status==="accepted")||
-(incoming.exists&&incoming.data().status==="accepted");
-
+const pair=await getPairRequests("messageRequests",currentUser.uid,activeChatUid);
+const outgoing=pair.outgoing,incoming=pair.incoming;
+const accepted=(outgoing&&outgoing.status==="accepted")||(incoming&&incoming.status==="accepted");
 if(accepted){
 await addMessageToChat(activeChatUid,text,"accepted",replyTarget);
-}else{
-const outgoingData=outgoing.exists?outgoing.data():null;
-const incomingData=incoming.exists?incoming.data():null;
-
-if(outgoingData&&outgoingData.status==="pending"&&outgoingData.fromUid===currentUser.uid){
+}else if(outgoing&&outgoing.status==="pending"&&outgoing.fromUid===currentUser.uid){
 await sendPendingMessage(activeChatUid,text,replyTarget);
-}else if(incomingData&&incomingData.status==="pending"&&incomingData.toUid===currentUser.uid){
+}else if(incoming&&incoming.status==="pending"&&incoming.toUid===currentUser.uid){
 await addMessageToChat(activeChatUid,text,"request-reply",replyTarget);
 }else{
-alert("Message request is no longer active.");
-return;
+alert("Message request is no longer active.");return;
 }
-}
-
 $("chatInput").value="";
 cancelReply();
-
-}catch(error){
-alert("Message could not be sent: "+error.message);
-}
+}catch(error){alert("Message could not be sent: "+error.message);}
 }
 
 $("chatInput").addEventListener("keydown",event=>{
 if(event.key==="Enter")sendChatMessage();
 });
+
+// DIAGNOSTICS
 
 // DIAGNOSTICS
 
